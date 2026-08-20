@@ -204,6 +204,32 @@ class TabMModel(AbstractTorchModel):
         # Given the good mem estimates with overhead, we set the threshold to 1.
         return super()._validate_fit_memory_usage(mem_error_threshold=mem_error_threshold, **kwargs)
 
+    @staticmethod
+    def _estimate_num_emb_params(
+        *,
+        num_emb_type: str,
+        n_numerical: int,
+        num_emb_n_bins: int,
+        d_embedding: int,
+        n_frequencies: int,
+    ) -> int:
+        """Parameter count of the numerical embedding, by family.
+
+        The families size very differently: the piecewise-linear one scales with the bin
+        count, the periodic one with the frequency count (and its lite variant shares its
+        linear layer across features instead of holding one per feature).
+        """
+        if num_emb_type == "none":
+            return 0
+        if num_emb_type in ("pwl", "pwl-tree"):
+            return n_numerical * (num_emb_n_bins + 1) * d_embedding
+        if num_emb_type == "periodic":
+            return n_numerical * (n_frequencies + 2 * n_frequencies * d_embedding)
+        if num_emb_type == "periodic-lite":
+            return n_numerical * n_frequencies + 2 * n_frequencies * d_embedding
+        # linear-relu: one (1, d_embedding) weight plus bias per feature.
+        return 2 * n_numerical * d_embedding
+
     @classmethod
     def _estimate_tabm_ram(
         cls,
@@ -228,14 +254,33 @@ class TabMModel(AbstractTorchModel):
         if predict_batch_size == "auto":
             # matches TabMImplementation's "auto" resolution (eval batch = train batch)
             predict_batch_size = batch_size
+        num_emb_type = hyperparameters.get("num_emb_type", "pwl")
+        arch_type = hyperparameters.get("arch_type", "tabm-mini")
         # not completely sure
-        n_params_num_emb = n_numerical * (num_emb_n_bins + 1) * d_embedding
-        n_params_mlp = (
-            (n_numerical + sum(cat_sizes)) * d_embedding * (d_block + tabm_k)
-            + (n_blocks - 1) * d_block**2
-            + n_blocks * d_block
-            + d_block * (1 + max(1, n_classes))
+        n_params_num_emb = cls._estimate_num_emb_params(
+            num_emb_type=num_emb_type,
+            n_numerical=n_numerical,
+            num_emb_n_bins=num_emb_n_bins,
+            d_embedding=d_embedding,
+            n_frequencies=hyperparameters.get("num_emb_n_frequencies", 48),
         )
+        # With no numerical embedding each numerical feature enters the backbone as a
+        # single scalar rather than a d_embedding-wide vector.
+        d_num_in = n_numerical * (1 if num_emb_type == "none" else d_embedding)
+        # ``tabm-packed`` gives every one of the k submodels its own copy of every hidden
+        # weight matrix, rather than sharing them. Missing this would under-budget the
+        # arch by a factor of k and OOM the GPU.
+        hidden_copies = tabm_k if arch_type == "tabm-packed" else 1
+        n_params_mlp = (
+            (d_num_in + sum(cat_sizes)) * (hidden_copies * d_block + tabm_k)
+            + hidden_copies * (n_blocks - 1) * d_block**2
+            + hidden_copies * n_blocks * d_block
+            + tabm_k * d_block * (1 + max(1, n_classes))
+        )
+        if arch_type == "tabm":
+            # BatchEnsemble shares each weight matrix but adds per-member r/s/bias vectors
+            # on every block, which is ~9% of this arch's parameters at typical widths.
+            n_params_mlp += 3 * tabm_k * n_blocks * d_block
         # 4 bytes per float, up to 5 copies of parameters (1 standard, 1 .grad, 2 adam, 1 best_epoch)
         mem_params = 4 * 5 * (n_params_num_emb + n_params_mlp)
 
@@ -247,7 +292,7 @@ class TabMModel(AbstractTorchModel):
         # k=32, 169 numerical features).
         n_floats_forward = n_numerical * (4 * num_emb_n_bins + d_embedding)
         # before and after scale
-        n_floats_forward += 2 * (sum(cat_sizes) + n_numerical * d_embedding)
+        n_floats_forward += 2 * (sum(cat_sizes) + d_num_in)
         # 2 for pre-act, post-act
         n_floats_forward += n_blocks * 2 * d_block + 2 * max(1, n_classes)
         # training runs forward+backward at the full train batch size; eval is no_grad at

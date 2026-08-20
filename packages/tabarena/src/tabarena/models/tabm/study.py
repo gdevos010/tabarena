@@ -1,15 +1,26 @@
-"""Optimizer and learning-rate studies for TabM.
+"""Studies of TabM's training recipe, architecture, and search space.
 
-TabM's TabArena recipe optimizes with AdamW at a constant learning rate and stops on
-validation patience. These studies ask whether either half of that is leaving accuracy
-on the table, and they are built so the answer is attributable:
+TabM's TabArena recipe optimizes with AdamW at a constant learning rate, embeds numerical
+features with piecewise-linear embeddings over quantile bins, uses the ``tabm-mini``
+architecture, and tunes over a search space narrower than the one TabM's authors
+recommend. Each study below questions one of those choices, and each is built so the
+answer is attributable to the one thing it varies:
 
-* :data:`TABM_LR_STUDY` varies the learning-rate schedule and holds the optimizer at
-  AdamW.
-* :data:`TABM_OPTIMIZER_STUDY` varies the optimizer and holds the schedule constant,
-  then crosses the two best-motivated changes.
+* :data:`TABM_LR_STUDY` varies the learning-rate schedule, holding the optimizer at AdamW.
+* :data:`TABM_OPTIMIZER_STUDY` varies the optimizer, holding the schedule constant, then
+  crosses the two best-motivated changes.
+* :data:`TABM_EMBEDDINGS_STUDY` varies the numerical embedding family and how the
+  piecewise-linear one picks its bins.
+* :data:`TABM_ARCH_STUDY` varies the TabM architecture between its three variants.
+* :data:`TABM_SEARCH_SPACE_STUDY` widens the three search-space ranges where TabArena is
+  narrower than upstream. Unlike the others it only means something under tuning.
 
-**The epoch budget is the reason both studies fix ``n_epochs``.** A cosine or linear
+Every study carries a ``baseline`` arm reproducing today's recipe, so an arm is always
+read against the thing it is trying to beat rather than only against its siblings.
+
+The first two studies additionally fix an epoch budget, and carry a second reference arm,
+``control``, that is the production recipe under that budget. **The epoch budget is the
+reason they fix ``n_epochs``.** A cosine or linear
 decay is a function of the total number of steps, and TabM's loop has no total: it runs
 until patience expires. Two things follow. The budget has to be fixed
 (``n_epochs=100``), and patience has to be loose enough that arms actually reach the end
@@ -18,11 +29,13 @@ keeping best-epoch restore). A decay arm run under the production ``patience=16`
 typically stop a third of the way into its schedule and be indistinguishable from
 ``warmup_constant``, which would make the study measure nothing.
 
-That fixed budget is itself a change from production, so both studies carry two
-reference arms rather than one: ``baseline`` reproduces today's recipe exactly (unbounded
-epochs, ``patience=16``, constant learning rate) and ``control`` is the same recipe under
-the studies' fixed budget. ``control`` is what the other arms should be read against;
-``baseline`` versus ``control`` prices the budget change on its own.
+That fixed budget is itself a change from production, which is why those two studies have
+``control`` as well: ``baseline`` reproduces today's recipe exactly (unbounded epochs,
+``patience=16``, constant learning rate) and ``control`` is the same recipe under the
+fixed budget. ``control`` is what their other arms should be read against; ``baseline``
+versus ``control`` prices the budget change on its own. The embedding, architecture, and
+search-space studies need no budget, so they run the production recipe directly and
+``baseline`` is their only reference arm.
 
 One caveat to watch when reading results: the fit's ``time_limit`` can truncate an arm
 before its budget is spent, since the loop stops once it projects that another epoch
@@ -46,13 +59,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from tabarena.models.tabm.hpo import generate_configs_tabm
+from tabarena.models.tabm.hpo import generate_configs_tabm, generate_configs_tabm_expanded
 from tabarena.models.tabm.model import TabMModel
 from tabarena.models.utils import convert_numpy_dtypes
 from tabarena.studies import Arm, Study
 
-#: The protocol every arm shares. Fixing the budget is what makes a decayed schedule
-#: well-defined; see the module docstring.
+#: The protocol the schedule-sensitive studies share. Fixing the budget is what makes a
+#: decayed schedule well-defined; see the module docstring.
 STUDY_BASE_CONFIG = {
     "n_epochs": 100,
     "patience": 100,
@@ -73,6 +86,13 @@ _BASELINE_ARM = Arm(
 _CONTROL_ARM = Arm(
     name="control",
     description="AdamW at a constant LR under the study's fixed epoch budget.",
+)
+
+#: The reference arm for a study that already runs the production recipe: it needs no
+#: overrides, so it is the study's default config.
+_PRODUCTION_BASELINE_ARM = Arm(
+    name="baseline",
+    description="Today's TabArena recipe, unchanged.",
 )
 
 
@@ -198,5 +218,132 @@ TABM_OPTIMIZER_STUDY = Study(
     ),
 )
 
+#: Depth is pinned across the embedding arms because ``TabM.make`` resolves ``n_blocks``
+#: from whether embeddings are present at all (2 with, 3 without). Left on "auto", the
+#: ``none`` arm would silently be a deeper model than every other arm, and the study would
+#: be comparing depth as much as embeddings. 2 is what the embedded arms resolve to
+#: anyway, so pinning it changes only the ``none`` arm.
+EMBEDDING_STUDY_BASE_CONFIG = {**PRODUCTION_RECIPE, "n_blocks": 2}
+
+
+def generate_frequency_scale_configs(num_configs: int, seed: int = 1234) -> list[dict]:
+    """Sample the periodic embeddings' frequency initialization scale.
+
+    The embeddings paper reports this as the most sensitive hyperparameter of the periodic
+    family, and the shared TabM search space has no dimension for it, so a periodic arm
+    tuned only on the shared space would be tuned with its key knob pinned at a default.
+    """
+    rng = np.random.default_rng(seed)
+    return [
+        convert_numpy_dtypes({"num_emb_frequency_init_scale": np.exp(rng.uniform(np.log(0.01), np.log(10.0)))})
+        for _ in range(num_configs)
+    ]
+
+
+TABM_EMBEDDINGS_STUDY = Study(
+    name="emb",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=EMBEDDING_STUDY_BASE_CONFIG,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        Arm(
+            name="baseline",
+            description="Piecewise-linear embeddings over quantile bins: today's default.",
+        ),
+        Arm(
+            name="tree-bins",
+            overrides={"num_emb_type": "pwl-tree"},
+            description="The same embeddings over target-aware decision-tree bins. Places bin "
+            "edges where the target changes rather than where the feature mass is. Costs one "
+            "sklearn tree fit per numerical feature, so watch the fit time on wide data.",
+        ),
+        Arm(
+            name="periodic",
+            overrides={"num_emb_type": "periodic"},
+            search_space_func=generate_frequency_scale_configs,
+            description="PLR embeddings: random Fourier features, then linear and ReLU.",
+        ),
+        Arm(
+            name="periodic-lite",
+            overrides={"num_emb_type": "periodic-lite"},
+            search_space_func=generate_frequency_scale_configs,
+            description="PLR(lite): the same, with the linear layer shared across features. "
+            "Much cheaper on wide data, so a tie with `periodic` is still a win.",
+        ),
+        Arm(
+            name="linear-relu",
+            overrides={"num_emb_type": "linear-relu"},
+            description="Plain linear-plus-ReLU embeddings. The ablation floor: separates the "
+            "benefit of embedding at all from the benefit of a particular family.",
+        ),
+        Arm(
+            name="none",
+            overrides={"num_emb_type": "none"},
+            description="Scalar features straight into the backbone. Prices the embeddings.",
+        ),
+    ),
+)
+
+
+TABM_ARCH_STUDY = Study(
+    name="arch",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=PRODUCTION_RECIPE,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        _PRODUCTION_BASELINE_ARM,
+        Arm(
+            name="tabm",
+            overrides={"arch_type": "tabm"},
+            description="The full BatchEnsemble architecture. Upstream's README calls this the "
+            "default and expects it to perform best in most cases, but TabArena has only ever "
+            "benchmarked tabm-mini, so the claim is untested here.",
+        ),
+        Arm(
+            name="packed",
+            overrides={"arch_type": "tabm-packed"},
+            description="k fully independent MLPs, sharing only the embeddings. The most "
+            "expensive arm by far: the backbone holds k copies of every weight matrix, so at "
+            "k=32 it is ~32x the backbone parameters and memory of the other two.",
+        ),
+    ),
+)
+
+
+TABM_SEARCH_SPACE_STUDY = Study(
+    name="space",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=PRODUCTION_RECIPE,
+    search_space_func=generate_configs_tabm,
+    # Both arms are identical at their default config: the arms differ only in what they
+    # sample, so comparing them without tuning would burn a run on two copies of the same
+    # model.
+    min_configs=25,
+    arms=(
+        _PRODUCTION_BASELINE_ARM,
+        Arm(
+            name="expanded",
+            search_space_func=generate_configs_tabm_expanded,
+            description="Widen lr, n_blocks, and d_block to the ranges TabM's authors "
+            "recommend. TabArena's space is narrower on all three, and always in the "
+            "direction of excluding the smaller, faster models that suit its many small "
+            "datasets.",
+        ),
+    ),
+)
+
+
 #: Every study defined here, by name.
-TABM_STUDIES = {study.name: study for study in (TABM_LR_STUDY, TABM_OPTIMIZER_STUDY)}
+TABM_STUDIES = {
+    study.name: study
+    for study in (
+        TABM_LR_STUDY,
+        TABM_OPTIMIZER_STUDY,
+        TABM_EMBEDDINGS_STUDY,
+        TABM_ARCH_STUDY,
+        TABM_SEARCH_SPACE_STUDY,
+    )
+}

@@ -100,6 +100,11 @@ class Study:
         search_space_func: the model's random search-space sampler, called with the
             number of configs. Must be deterministic, so that all arms draw the same
             configurations.
+        min_configs: the smallest ``n_configs`` :meth:`build_models` will accept. Defaults
+            to 0, since most studies are answerable from each arm's default config. Set it
+            for a study whose arms differ only in what they *sample*: those arms are
+            identical at their default config, so launching such a study untuned would
+            spend a full benchmark run on copies of the same model.
     """
 
     name: str
@@ -108,6 +113,7 @@ class Study:
     module: str
     base_config: Mapping[str, Any] = field(default_factory=dict)
     search_space_func: Callable[[int], list[dict]] | None = None
+    min_configs: int = 0
 
     def __post_init__(self) -> None:
         if not self.arms:
@@ -196,8 +202,18 @@ class Study:
         Args:
             n_configs: random configs per arm, on top of each arm's default config.
                 ``0`` runs the default config only, which is the cheapest way to compare
-                recipes; a positive value additionally compares them under tuning.
+                recipes; a positive value additionally compares them under tuning. Must be
+                at least :attr:`min_configs`.
+
+        Raises:
+            ValueError: if ``n_configs`` is below :attr:`min_configs`, which would launch
+                a run whose arms cannot differ.
         """
+        if n_configs < self.min_configs:
+            raise ValueError(
+                f"Study {self.name!r} needs n_configs >= {self.min_configs} to be meaningful "
+                f"(its arms differ in what they sample, not in their default config), got {n_configs}."
+            )
         return [(self.config_generator(arm), n_configs) for arm in self.arms]
 
     def eval_methods(self) -> list[EvalMethod]:
@@ -216,9 +232,19 @@ class Study:
         lines = [f"Study {self.name!r} ({len(self.arms)} arms on {self.model_cls.ag_name})"]
         if self.base_config:
             lines.append(f"  base config: {dict(self.base_config)}")
+        if self.min_configs:
+            lines.append(f"  requires n_configs >= {self.min_configs} (its arms differ only in what they sample)")
         lines.extend(
-            f"  {arm.name:<{width}}  {arm.description or '-'}\n"
-            f"  {'':<{width}}  overrides: {dict(arm.overrides) or '(none: baseline)'}"
+            f"  {arm.name:<{width}}  {arm.description or '-'}\n  {'':<{width}}  {self._arm_delta(arm)}"
             for arm in self.arms
         )
         return "\n".join(lines)
+
+    def _arm_delta(self, arm: Arm) -> str:
+        """How ``arm`` differs from the study's base config, for :meth:`summary`."""
+        parts = []
+        if arm.overrides:
+            parts.append(f"overrides: {dict(arm.overrides)}")
+        if arm.search_space_func is not None:
+            parts.append(f"samples its own: {arm.search_space_func.__name__}")
+        return "; ".join(parts) if parts else "(no change: this is the reference arm)"

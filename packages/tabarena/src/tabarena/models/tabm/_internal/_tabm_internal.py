@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
-import rtdl_num_embeddings
 import tabm
 import torch
 from autogluon.core.metrics import compute_metric
@@ -35,6 +34,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OrdinalEncoder, QuantileTransformer
 from sklearn.utils.validation import check_is_fitted
 
+from .embeddings import BINNED_NUM_EMB_TYPES, build_num_embeddings
 from .optim import SELF_SCHEDULING_OPTIMIZERS, build_optimizer, set_optimizer_mode
 from .schedules import HORIZON_SCHEDULES, build_lr_schedule, resolve_total_steps, resolve_warmup_steps
 from .tabm_utils import get_tabm_auto_batch_size
@@ -67,7 +67,11 @@ KNOWN_CONFIG_KEYS = frozenset(
         "d_embedding",
         "dropout",
         "n_blocks",
+        "num_emb_frequency_init_scale",
         "num_emb_n_bins",
+        "num_emb_n_frequencies",
+        "num_emb_tree_min_impurity_decrease",
+        "num_emb_tree_min_samples_leaf",
         "num_emb_type",
         "tabm_k",
         # Optimization.
@@ -265,7 +269,7 @@ class TabMImplementation:
 
         # -- Resolve "auto" hyperparameters
         num_emb_n_bins = min(num_emb_n_bins, n_train - 1)
-        if n_train <= 2:
+        if n_train <= 2 and num_emb_type in BINNED_NUM_EMB_TYPES:
             num_emb_type = "none"  # no valid number of bins for piecewise-linear embeddings
         if batch_size == "auto":
             batch_size = get_tabm_auto_batch_size(n_samples=n_train, n_features=X_train.shape[1])
@@ -321,6 +325,8 @@ class TabMImplementation:
         self._amp_dtype, self._amp_enabled = self._resolve_amp(allow_amp)
         model = self._build_model(
             x_num_train=x_num_train,
+            # Only ``pwl-tree`` reads the targets, to place its bins where the target changes.
+            y_train=y_train_t,
             cat_cardinalities=self.ord_enc_.get_cardinalities() if self.ord_enc_ else [],
             num_emb_type=num_emb_type,
             num_emb_n_bins=num_emb_n_bins,
@@ -463,6 +469,7 @@ class TabMImplementation:
         self,
         *,
         x_num_train: torch.Tensor | None,
+        y_train: torch.Tensor | None,
         cat_cardinalities: list[int],
         num_emb_type: str,
         num_emb_n_bins: int,
@@ -474,14 +481,21 @@ class TabMImplementation:
         tabm_k: int,
     ) -> tabm.TabM:
         num_embeddings = None
-        if num_emb_type == "pwl" and self.n_num_features_ > 0:
-            bins = rtdl_num_embeddings.compute_bins(x_num_train, n_bins=num_emb_n_bins)
-            num_embeddings = rtdl_num_embeddings.PiecewiseLinearEmbeddings(
-                bins,
+        if self.n_num_features_ > 0:
+            num_embeddings = build_num_embeddings(
+                num_emb_type,
+                x_num_train=x_num_train,
+                y_train=y_train,
+                regression=self.task_type_ == "regression",
                 d_embedding=d_embedding,
-                activation=False,
-                version="B",
+                n_bins=num_emb_n_bins,
+                n_frequencies=self.config.get("num_emb_n_frequencies", 48),
+                frequency_init_scale=self.config.get("num_emb_frequency_init_scale", 0.01),
+                tree_min_samples_leaf=self.config.get("num_emb_tree_min_samples_leaf", 64),
+                tree_min_impurity_decrease=self.config.get("num_emb_tree_min_impurity_decrease", 1e-4),
             )
+            if num_embeddings is not None:
+                num_embeddings = num_embeddings.to(self.device_)
 
         make_kwargs: dict[str, Any] = dict(
             n_num_features=self.n_num_features_,
