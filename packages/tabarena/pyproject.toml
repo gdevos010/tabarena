@@ -97,6 +97,15 @@ search_spaces = ["configspace>=1.2,<2.0"]
 realmlp = ["pytabkit>=1.5.0,<2.0"]
 tabdpt = ["tabdpt>=1.2.0"]
 tabm = ["torch", "tabm>=0.0.3", "rtdl_num_embeddings>=0.0.12"]
+# Alternative optimizers for the TabM optimizer/LR studies (tabarena.models.tabm.study).
+# Deliberately not folded into `tabm`: the benchmarked TabM recipe uses AdamW, and these
+# are only imported by the study arms that name them.
+tabm-study = [
+  "tabarena[tabm]",
+  "adam-atan2-pytorch>=0.4.0",
+  "muon-optimizer>=0.1.0",
+  "schedulefree>=1.4.0",
+]
 
 # Extended model extras — opt-in individually or together via the `extended` union below.
 modernnca = ["category_encoders"]

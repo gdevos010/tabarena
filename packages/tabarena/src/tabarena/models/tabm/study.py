@@ -1,0 +1,202 @@
+"""Optimizer and learning-rate studies for TabM.
+
+TabM's TabArena recipe optimizes with AdamW at a constant learning rate and stops on
+validation patience. These studies ask whether either half of that is leaving accuracy
+on the table, and they are built so the answer is attributable:
+
+* :data:`TABM_LR_STUDY` varies the learning-rate schedule and holds the optimizer at
+  AdamW.
+* :data:`TABM_OPTIMIZER_STUDY` varies the optimizer and holds the schedule constant,
+  then crosses the two best-motivated changes.
+
+**The epoch budget is the reason both studies fix ``n_epochs``.** A cosine or linear
+decay is a function of the total number of steps, and TabM's loop has no total: it runs
+until patience expires. Two things follow. The budget has to be fixed
+(``n_epochs=100``), and patience has to be loose enough that arms actually reach the end
+of it (``patience=100``, which leaves early stopping in place as a safety net while
+keeping best-epoch restore). A decay arm run under the production ``patience=16`` would
+typically stop a third of the way into its schedule and be indistinguishable from
+``warmup_constant``, which would make the study measure nothing.
+
+That fixed budget is itself a change from production, so both studies carry two
+reference arms rather than one: ``baseline`` reproduces today's recipe exactly (unbounded
+epochs, ``patience=16``, constant learning rate) and ``control`` is the same recipe under
+the studies' fixed budget. ``control`` is what the other arms should be read against;
+``baseline`` versus ``control`` prices the budget change on its own.
+
+One caveat to watch when reading results: the fit's ``time_limit`` can truncate an arm
+before its budget is spent, since the loop stops once it projects that another epoch
+would exceed the limit. A decayed arm truncated at epoch 40 of 100 never reaches its low
+learning rates, which reads as "the schedule did not help" when the real cause is the
+budget. Compare each arm's epoch counts against ``control`` on the large datasets before
+concluding anything there, and raise the run's time limit rather than lowering
+``n_epochs`` if the two diverge.
+
+Every other setting is shared, so an arm differs from ``control`` only in the field it is
+named for. Learning rates are deliberately *not* re-tuned per optimizer in the
+default-config pass: that pass asks whether an optimizer is better as a drop-in. Muon's
+learning rate lives on a different scale from Adam's (spectral norm per update, not
+parameter units), so it is the one knob given its own sampler for the tuned pass.
+
+Run them with ``Study.build_models()`` and evaluate with ``Study.eval_methods()``; see
+:mod:`tabarena.studies` for how an arm becomes a separately scored method.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from tabarena.models.tabm.hpo import generate_configs_tabm
+from tabarena.models.tabm.model import TabMModel
+from tabarena.models.utils import convert_numpy_dtypes
+from tabarena.studies import Arm, Study
+
+#: The protocol every arm shares. Fixing the budget is what makes a decayed schedule
+#: well-defined; see the module docstring.
+STUDY_BASE_CONFIG = {
+    "n_epochs": 100,
+    "patience": 100,
+}
+
+#: Today's production recipe: unbounded epochs stopped by patience, constant learning rate.
+PRODUCTION_RECIPE = {
+    "n_epochs": 1_000_000_000,
+    "patience": 16,
+}
+
+_BASELINE_ARM = Arm(
+    name="baseline",
+    overrides=PRODUCTION_RECIPE,
+    description="Today's TabArena recipe: AdamW, constant LR, patience-stopped.",
+)
+
+_CONTROL_ARM = Arm(
+    name="control",
+    description="AdamW at a constant LR under the study's fixed epoch budget.",
+)
+
+
+def generate_muon_lr_configs(num_configs: int, seed: int = 1234) -> list[dict]:
+    """Sample Muon's learning rate, which the shared TabM search space does not cover.
+
+    Muon's learning rate is in units of spectral norm per update, so it is unrelated to
+    the Adam-scaled ``lr`` the shared space samples (that one still applies, to Muon's
+    auxiliary AdamW group). The range brackets the upstream default of 0.02.
+    """
+    rng = np.random.default_rng(seed)
+    return [
+        convert_numpy_dtypes({"muon_lr": np.exp(rng.uniform(np.log(3e-3), np.log(1e-1)))}) for _ in range(num_configs)
+    ]
+
+
+TABM_LR_STUDY = Study(
+    name="lr",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=STUDY_BASE_CONFIG,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        _BASELINE_ARM,
+        _CONTROL_ARM,
+        Arm(
+            name="warmup",
+            overrides={"lr_schedule": "warmup_constant"},
+            description="Warm-up with no decay. The control for the decay arms: without it, "
+            "a cosine arm beating the constant arm cannot say which half did the work.",
+        ),
+        Arm(
+            name="cosine",
+            overrides={"lr_schedule": "warmup_cosine"},
+            description="Linear warm-up, then cosine decay to zero.",
+        ),
+        Arm(
+            name="linear",
+            overrides={"lr_schedule": "warmup_linear"},
+            description="Linear warm-up, then linear decay to zero.",
+        ),
+        Arm(
+            name="wsd",
+            overrides={"lr_schedule": "wsd", "lr_decay_frac": 0.2},
+            description="Warmup-stable-decay: hold the peak, then decay over the last fifth. "
+            "Spends most of the budget at the peak, unlike cosine.",
+        ),
+        Arm(
+            name="plateau",
+            overrides={"lr_schedule": "plateau", "plateau_factor": 0.3, "plateau_patience": 4},
+            description="Decay on a validation plateau. The one decaying schedule that needs no "
+            "epoch budget, so it is also the only one deployable under the production recipe.",
+        ),
+    ),
+)
+
+
+TABM_OPTIMIZER_STUDY = Study(
+    name="optim",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=STUDY_BASE_CONFIG,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        _BASELINE_ARM,
+        _CONTROL_ARM,
+        Arm(
+            name="muon",
+            overrides={"optimizer": "muon"},
+            search_space_func=generate_muon_lr_configs,
+            description="Muon on the hidden weight matrices, auxiliary AdamW on everything else.",
+        ),
+        Arm(
+            name="muon-head",
+            overrides={"optimizer": "muon", "muon_scope": "hidden+head"},
+            search_space_func=generate_muon_lr_configs,
+            description="Muon extended to the ensemble output head, which upstream advises against. "
+            "Tests whether that advice holds for a k-member head.",
+        ),
+        Arm(
+            name="adam-atan2",
+            overrides={"optimizer": "adam_atan2"},
+            description="AdamW with the atan2 update rule, which removes epsilon from the "
+            "denominator and makes the update scale-invariant.",
+        ),
+        Arm(
+            name="adopt-atan2",
+            overrides={"optimizer": "adopt_atan2"},
+            description="ADOPT with the same atan2 change. Decorrelates the second-moment "
+            "estimate from the current gradient, removing Adam's beta2 convergence condition.",
+        ),
+        Arm(
+            name="schedule-free",
+            overrides={"optimizer": "schedule_free_adamw", "lr_warmup_frac": 0.05},
+            description="Schedule-free AdamW: averages the iterates instead of decaying the LR. "
+            "The only optimizer here that needs no epoch budget.",
+        ),
+        Arm(
+            name="nadam",
+            overrides={"optimizer": "nadam"},
+            description="AdamW with Nesterov momentum. A cheap check that any win above is "
+            "specific rather than just 'not plain AdamW'.",
+        ),
+        Arm(
+            name="radam",
+            overrides={"optimizer": "radam"},
+            description="Rectified Adam, which warms up the adaptive term implicitly. Reads "
+            "against the lr study's warmup arm.",
+        ),
+        Arm(
+            name="muon-cosine",
+            overrides={"optimizer": "muon", "lr_schedule": "warmup_cosine"},
+            search_space_func=generate_muon_lr_configs,
+            description="Muon crossed with cosine decay: Muon is normally reported with a decayed "
+            "schedule, so a constant-LR Muon arm may understate it.",
+        ),
+        Arm(
+            name="adam-atan2-cosine",
+            overrides={"optimizer": "adam_atan2", "lr_schedule": "warmup_cosine"},
+            description="The same cross for adam-atan2, to tell an optimizer effect apart from an "
+            "optimizer-times-schedule interaction.",
+        ),
+    ),
+)
+
+#: Every study defined here, by name.
+TABM_STUDIES = {study.name: study for study in (TABM_LR_STUDY, TABM_OPTIMIZER_STUDY)}

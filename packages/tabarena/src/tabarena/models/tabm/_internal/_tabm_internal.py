@@ -7,7 +7,8 @@ the package leaves to the caller:
 
 * preprocessing -- quantile-normalised numerical features and ordinal-encoded
   categorical features (with a reserved slot for unknown/missing categories);
-* the training loop -- AdamW with early stopping and an optional time budget;
+* the training loop -- a configurable optimizer and learning-rate schedule (see
+  :mod:`.optim` and :mod:`.schedules`) with early stopping and an optional time budget;
 * ensemble-aware prediction -- averaging the ``k`` submodel outputs.
 
 The original TabArena implementation was partially adapted from pytabkit's TabM
@@ -17,6 +18,7 @@ implementation.
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from typing import TYPE_CHECKING, Any, Literal
@@ -33,6 +35,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OrdinalEncoder, QuantileTransformer
 from sklearn.utils.validation import check_is_fitted
 
+from .optim import SELF_SCHEDULING_OPTIMIZERS, build_optimizer, set_optimizer_mode
+from .schedules import HORIZON_SCHEDULES, build_lr_schedule, resolve_total_steps, resolve_warmup_steps
 from .tabm_utils import get_tabm_auto_batch_size
 
 if TYPE_CHECKING:
@@ -41,6 +45,60 @@ if TYPE_CHECKING:
 TaskType = Literal["regression", "binclass", "multiclass"]
 
 logger = logging.getLogger(__name__)
+
+#: Every hyperparameter :class:`TabMImplementation` understands, plus the execution
+#: context ``TabMModel`` injects (``device``, ``problem_type``, ``n_threads``, ...).
+#:
+#: The config is read with ``.get(name, default)``, so an unrecognised key would
+#: otherwise be accepted and ignored -- a typo in a search space would then quietly
+#: benchmark the default config instead of the intended one. :meth:`validate_config`
+#: rejects unknown keys up front rather than letting that happen.
+KNOWN_CONFIG_KEYS = frozenset(
+    {
+        # Execution context, set by the AutoGluon wrapper rather than by a search space.
+        "device",
+        "n_threads",
+        "problem_type",
+        "random_state",
+        "verbosity",
+        # Architecture.
+        "arch_type",
+        "d_block",
+        "d_embedding",
+        "dropout",
+        "n_blocks",
+        "num_emb_n_bins",
+        "num_emb_type",
+        "tabm_k",
+        # Optimization.
+        "betas",
+        "gradient_clipping_norm",
+        "lr",
+        "muon_lr",
+        "muon_momentum",
+        "muon_scope",
+        "optimizer",
+        "weight_decay",
+        # Learning-rate schedule.
+        "lr_decay_frac",
+        "lr_final_frac",
+        "lr_schedule",
+        "lr_warmup_frac",
+        "lr_warmup_steps",
+        "plateau_factor",
+        "plateau_patience",
+        # Training loop.
+        "allow_amp",
+        "amp",
+        "average_logits",
+        "batch_size",
+        "compile_model",
+        "eval_batch_size",
+        "n_epochs",
+        "patience",
+        "share_training_batches",
+    }
+)
 
 
 class RTDLQuantileTransformer(BaseEstimator, TransformerMixin):
@@ -120,26 +178,30 @@ class TabMOrdinalEncoder(BaseEstimator, TransformerMixin):
         return self.cardinalities_
 
 
-def make_parameter_groups(model: torch.nn.Module, weight_decay: float) -> list[dict[str, Any]]:
-    """Split parameters into weight-decayed and decay-free groups.
+def validate_config(config: dict[str, Any]) -> None:
+    """Reject hyperparameters this harness does not understand.
 
-    Following TabM's default optimisation setup, bias parameters are excluded from
-    weight decay. The supported TabM architectures use no normalisation layers, so
-    biases are the only decay-free parameters in practice.
+    Args:
+        config: the hyperparameters plus execution context handed to
+            :class:`TabMImplementation`.
+
+    Raises:
+        ValueError: if ``config`` holds a key outside :data:`KNOWN_CONFIG_KEYS`.
     """
-    decay, no_decay = [], []
-    for name, param in model.named_parameters():
-        (no_decay if name.endswith("bias") else decay).append(param)
-    return [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
-    ]
+    unknown = sorted(set(config) - KNOWN_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown TabM hyperparameter(s): {unknown}. Supported: {sorted(KNOWN_CONFIG_KEYS)}. "
+            "Unknown keys are rejected because they would otherwise be ignored, and a config that "
+            "is silently ignored looks exactly like a config that had no effect."
+        )
 
 
 class TabMImplementation:
     """Fit/predict harness for :class:`tabm.TabM`."""
 
     def __init__(self, early_stopping_metric: Scorer, **config):
+        validate_config(config)
         self.config = config
         self.early_stopping_metric = early_stopping_metric
 
@@ -193,6 +255,13 @@ class TabMImplementation:
         gradient_clipping_norm = self.config.get("gradient_clipping_norm", 1.0)
         # Mixed precision is GPU-only; ``allow_amp`` is kept as an alias.
         allow_amp = self.config.get("amp", self.config.get("allow_amp", False))
+        optimizer_name = self.config.get("optimizer", "adamw")
+        lr_schedule = self.config.get("lr_schedule", "constant")
+        if optimizer_name in SELF_SCHEDULING_OPTIMIZERS and lr_schedule != "constant":
+            raise ValueError(
+                f"optimizer={optimizer_name!r} schedules itself, so it must be paired with "
+                f"lr_schedule='constant', got {lr_schedule!r}."
+            )
 
         # -- Resolve "auto" hyperparameters
         num_emb_n_bins = min(num_emb_n_bins, n_train - 1)
@@ -265,14 +334,54 @@ class TabMImplementation:
         self.model_ = torch.compile(model) if compile_model else model
         k = model.k
 
-        optimizer = torch.optim.AdamW(make_parameter_groups(model, weight_decay), lr=lr)
+        # One optimizer step per batch; the schedule is driven in steps rather than epochs
+        # because tabular fits run many short epochs.
+        steps_per_epoch = math.ceil(n_train / batch_size)
+        total_steps = resolve_total_steps(
+            schedule=lr_schedule,
+            n_epochs=n_epochs,
+            steps_per_epoch=steps_per_epoch,
+        )
+        # Only the horizon-based schedules warm up through the scheduler; ``plateau``
+        # has no warm-up phase, and a self-scheduling optimizer warms up internally.
+        needs_warmup = lr_schedule in HORIZON_SCHEDULES or optimizer_name in SELF_SCHEDULING_OPTIMIZERS
+        warmup_steps = (
+            resolve_warmup_steps(
+                total_steps=total_steps,
+                warmup_frac=self.config.get("lr_warmup_frac", 0.05),
+                warmup_steps=self.config.get("lr_warmup_steps"),
+            )
+            if needs_warmup
+            else 0
+        )
+        optimizer = build_optimizer(
+            model,
+            optimizer=optimizer_name,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=tuple(self.config.get("betas", (0.9, 0.999))),
+            muon_lr=self.config.get("muon_lr"),
+            muon_momentum=self.config.get("muon_momentum", 0.95),
+            muon_scope=self.config.get("muon_scope", "hidden"),
+            warmup_steps=warmup_steps,
+        )
+        schedule = build_lr_schedule(
+            optimizer,
+            schedule=lr_schedule,
+            total_steps=total_steps,
+            warmup_steps=warmup_steps,
+            final_lr_frac=self.config.get("lr_final_frac", 0.0),
+            decay_frac=self.config.get("lr_decay_frac", 0.2),
+            plateau_factor=self.config.get("plateau_factor", 0.3),
+            plateau_patience=self.config.get("plateau_patience", 4),
+        )
         grad_scaler = (
             torch.amp.GradScaler(device.type) if self._amp_enabled and self._amp_dtype is torch.float16 else None
         )
         logger.log(
             15,
             f"Device: {device.type.upper()} | AMP: {self._amp_enabled} ({self._amp_dtype}) "
-            f"| torch.compile: {compile_model}",
+            f"| torch.compile: {compile_model} | optimizer: {optimizer_name} | lr_schedule: {lr_schedule}",
         )
 
         loss_fn = torch.nn.functional.mse_loss if task_type == "regression" else torch.nn.functional.cross_entropy
@@ -300,6 +409,7 @@ class TabMImplementation:
                 if predicted_time >= time_to_fit_in_seconds:
                     break
 
+            set_optimizer_mode(optimizer, training=True)
             for idx in progress(self._train_batches(n_train, k, batch_size, share_training_batches, device)):
                 model.train()
                 optimizer.zero_grad()
@@ -320,9 +430,14 @@ class TabMImplementation:
                     if gradient_clipping_norm not in (None, "none"):
                         torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clipping_norm)
                     optimizer.step()
+                schedule.on_batch_end()
 
+            # Eval mode before scoring so a schedule-free optimizer exposes its averaged
+            # iterates: those are the weights that get scored and checkpointed below.
+            set_optimizer_mode(optimizer, training=False)
             val_score = self._score(x_num_val, x_cat_val, y_val_np)
-            logger.log(15, f"Epoch {epoch}: (val) {val_score:.4f}")
+            schedule.on_epoch_end(val_score)
+            logger.log(15, f"Epoch {epoch}: (val) {val_score:.4f} | lr {schedule.current_lr()[0]:.3e}")
 
             if val_score > best_val:
                 best_val, best_epoch = val_score, epoch
