@@ -14,6 +14,14 @@ answer is attributable to the one thing it varies:
 * :data:`TABM_ARCH_STUDY` varies the TabM architecture between its three variants.
 * :data:`TABM_SEARCH_SPACE_STUDY` widens the three search-space ranges where TabArena is
   narrower than upstream. Unlike the others it only means something under tuning.
+* :data:`TABM_CAPACITY_STUDY` varies the ensemble size ``k``, which every TabArena config
+  has pinned at 32. Read it as a Pareto curve rather than a winner: TabArena reports train
+  and inference time alongside accuracy, and ``k`` moves all three.
+* :data:`TABM_RECIPE_STUDY` screens the remaining settings that every config pins to one
+  value, one arm per setting.
+* :data:`TABM_THROUGHPUT_STUDY` varies the prediction batch size. Its arms are
+  mathematically identical models, so their accuracy should match to float noise; what it
+  measures is ``time_infer_s``, plus the per-epoch validation pass inside ``time_train_s``.
 
 Every study carries a ``baseline`` arm reproducing today's recipe, so an arm is always
 read against the thing it is trying to beat rather than only against its siblings.
@@ -336,6 +344,102 @@ TABM_SEARCH_SPACE_STUDY = Study(
 )
 
 
+TABM_CAPACITY_STUDY = Study(
+    name="capacity",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=PRODUCTION_RECIPE,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        _PRODUCTION_BASELINE_ARM,
+        Arm(
+            name="k1",
+            overrides={"tabm_k": 1},
+            description="A single MLP. The floor that prices the ensemble: every other arm's "
+            "gain over this one is what TabM's ensembling actually buys.",
+        ),
+        Arm(name="k8", overrides={"tabm_k": 8}, description="An eighth of the default ensemble."),
+        Arm(name="k16", overrides={"tabm_k": 16}, description="Half the default ensemble."),
+        Arm(name="k64", overrides={"tabm_k": 64}, description="Twice the default ensemble."),
+    ),
+)
+
+
+TABM_RECIPE_STUDY = Study(
+    name="recipe",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=PRODUCTION_RECIPE,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        _PRODUCTION_BASELINE_ARM,
+        Arm(
+            name="shared-batches",
+            overrides={"share_training_batches": True},
+            description="Feed every submodel the same minibatch instead of an independent "
+            "permutation each. Cheaper per epoch and lighter on memory; the question is what "
+            "the lost sample diversity costs the ensemble.",
+        ),
+        Arm(
+            name="no-clipping",
+            overrides={"gradient_clipping_norm": "none"},
+            description="Drop gradient clipping, which is what TabM's own example does. "
+            "TabArena pins it at 1.0, a divergence from upstream that has never been tested. "
+            "Expect this arm to tie with the baseline on much of the suite: at the default "
+            "learning rate the gradient norm often stays well under 1.0, so the clip never "
+            "binds. It should separate on the high-learning-rate end of the search space, "
+            "which makes it more interesting tuned than at the default config.",
+        ),
+        Arm(
+            name="avg-logits",
+            overrides={"average_logits": True},
+            description="Average the k submodels in logit space rather than probability space. "
+            "Changes log-loss and AUC without changing which class wins, so read it on the "
+            "probabilistic metrics; it is a no-op on regression tasks.",
+        ),
+        Arm(
+            name="beta2-95",
+            overrides={"betas": (0.9, 0.95)},
+            description="A shorter second-moment memory than AdamW's 0.999 default.",
+        ),
+        Arm(
+            name="beta2-99",
+            overrides={"betas": (0.9, 0.99)},
+            description="The midpoint, and the default the atan2 optimizers ship with.",
+        ),
+    ),
+)
+
+
+TABM_THROUGHPUT_STUDY = Study(
+    name="throughput",
+    model_cls=TabMModel,
+    module=__name__,
+    base_config=PRODUCTION_RECIPE,
+    search_space_func=generate_configs_tabm,
+    arms=(
+        _PRODUCTION_BASELINE_ARM,
+        Arm(
+            name="eval-2x",
+            overrides={"eval_batch_size_multiplier": 2.0},
+            description="Predict at twice the train batch size.",
+        ),
+        Arm(
+            name="eval-4x",
+            overrides={"eval_batch_size_multiplier": 4.0},
+            description="Four times.",
+        ),
+        Arm(
+            name="eval-8x",
+            overrides={"eval_batch_size_multiplier": 8.0},
+            description="Eight times. Watch the memory estimate here: it budgets prediction at "
+            "the training cost per element, so a large multiplier buys speed by taking VRAM "
+            "budget away from parallel fold fitting. That trade is the finding.",
+        ),
+    ),
+)
+
+
 #: Every study defined here, by name.
 TABM_STUDIES = {
     study.name: study
@@ -345,5 +449,8 @@ TABM_STUDIES = {
         TABM_EMBEDDINGS_STUDY,
         TABM_ARCH_STUDY,
         TABM_SEARCH_SPACE_STUDY,
+        TABM_CAPACITY_STUDY,
+        TABM_RECIPE_STUDY,
+        TABM_THROUGHPUT_STUDY,
     )
 }

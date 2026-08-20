@@ -252,8 +252,9 @@ class TabMModel(AbstractTorchModel):
         tabm_k = hyperparameters.get("tabm_k", 32)
         predict_batch_size = hyperparameters.get("eval_batch_size", "auto")
         if predict_batch_size == "auto":
-            # matches TabMImplementation's "auto" resolution (eval batch = train batch)
-            predict_batch_size = batch_size
+            # matches TabMImplementation's "auto" resolution (the train batch, scaled)
+            multiplier = hyperparameters.get("eval_batch_size_multiplier", 1.0)
+            predict_batch_size = max(1, round(batch_size * multiplier))
         num_emb_type = hyperparameters.get("num_emb_type", "pwl")
         arch_type = hyperparameters.get("arch_type", "tabm-mini")
         # not completely sure

@@ -172,6 +172,50 @@ def test_the_expanded_arm_widens_exactly_the_intended_ranges() -> None:
             assert base_config[key] == wide_config[key]
 
 
+def test_the_capacity_study_brackets_the_default_ensemble_size() -> None:
+    """``tabm_k`` is pinned at 32 everywhere, so the study has to look both ways from it."""
+    study = TABM_STUDIES["capacity"]
+    sizes = sorted(study.arm_config(arm).get("tabm_k", 32) for arm in study.arms)
+    assert min(sizes) == 1, "a k=1 arm is what prices the ensemble against a single MLP"
+    assert 32 in sizes
+    assert max(sizes) > 32, "without a larger arm the study cannot say 32 is enough"
+
+
+def test_the_capacity_study_varies_only_the_ensemble_size() -> None:
+    for arm in TABM_STUDIES["capacity"].arms:
+        assert set(arm.overrides) <= {"tabm_k"}
+
+
+def test_the_recipe_study_changes_one_thing_per_arm() -> None:
+    """A one-factor-at-a-time screen: an arm changing two settings is not attributable."""
+    for arm in TABM_STUDIES["recipe"].arms:
+        assert len(arm.overrides) <= 1, f"{arm.name} changes {sorted(arm.overrides)}"
+
+
+def test_the_recipe_study_covers_the_pinned_constants() -> None:
+    """These are the settings every one of the 200 search-space configs pins to one value."""
+    changed = {key for arm in TABM_STUDIES["recipe"].arms for key in arm.overrides}
+    assert changed == {"share_training_batches", "gradient_clipping_norm", "average_logits", "betas"}
+
+
+def test_the_recipe_study_betas_arms_hold_beta1_fixed() -> None:
+    """Only the second-moment decay is under test; moving beta1 too would confound it."""
+    betas = [arm.overrides["betas"] for arm in TABM_STUDIES["recipe"].arms if "betas" in arm.overrides]
+    assert len(betas) >= 2
+    assert len({beta1 for beta1, _ in betas}) == 1
+    assert len({beta2 for _, beta2 in betas}) == len(betas)
+
+
+def test_the_throughput_study_varies_only_the_prediction_batch() -> None:
+    """Its arms must be the same model, or they measure accuracy instead of time."""
+    study = TABM_STUDIES["throughput"]
+    for arm in study.arms:
+        assert set(arm.overrides) <= {"eval_batch_size_multiplier"}
+    multipliers = sorted(study.arm_config(arm).get("eval_batch_size_multiplier", 1.0) for arm in study.arms)
+    assert multipliers[0] == 1.0
+    assert len(set(multipliers)) == len(multipliers)
+
+
 def test_study_arm_names_are_stable() -> None:
     """Arm names are baked into result paths, so a rename orphans an existing run's results."""
     assert [arm.name for arm in TABM_STUDIES["lr"].arms] == [

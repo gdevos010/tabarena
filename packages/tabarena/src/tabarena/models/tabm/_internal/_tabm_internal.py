@@ -98,6 +98,7 @@ KNOWN_CONFIG_KEYS = frozenset(
         "batch_size",
         "compile_model",
         "eval_batch_size",
+        "eval_batch_size_multiplier",
         "n_epochs",
         "patience",
         "share_training_batches",
@@ -273,7 +274,16 @@ class TabMImplementation:
             num_emb_type = "none"  # no valid number of bins for piecewise-linear embeddings
         if batch_size == "auto":
             batch_size = get_tabm_auto_batch_size(n_samples=n_train, n_features=X_train.shape[1])
-        self.eval_batch_size_ = batch_size if eval_batch_size == "auto" else eval_batch_size
+        # Prediction runs under no_grad, so it can use a larger batch than training. The
+        # multiplier scales the auto-resolved train batch rather than setting an absolute
+        # size, because the train batch is itself chosen from the dataset's shape: a fixed
+        # absolute would mean "one batch" on a small task and a memory spike on a wide one.
+        eval_batch_multiplier = self.config.get("eval_batch_size_multiplier", 1.0)
+        if eval_batch_multiplier <= 0:
+            raise ValueError(f"eval_batch_size_multiplier must be positive, got {eval_batch_multiplier}.")
+        self.eval_batch_size_ = (
+            max(1, round(batch_size * eval_batch_multiplier)) if eval_batch_size == "auto" else eval_batch_size
+        )
 
         # -- Fit preprocessing on the training split
         self.ord_enc_ = TabMOrdinalEncoder().fit(X_train[cat_col_names]) if cat_col_names else None
